@@ -7,7 +7,7 @@ from typing import List, Optional, Tuple
 import torch
 from huggingface_hub import snapshot_download
 
-from sglang.srt.distributed import GroupCoordinator, patch_tensor_parallel_group
+from sglang.srt.distributed import GroupCoordinator, patch_tensor_parallel_group, get_tensor_model_parallel_rank
 from sglang.srt.layers.dp_attention import disable_dp_size
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.sampler import get_token_ids_logprobs, get_top_logprobs
@@ -249,16 +249,27 @@ class EAGLEWorker(TpModelWorker):
             the batch id (used for overlap schedule), and number of accepted tokens.
         """
         if batch.forward_mode.is_decode():
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(f"[Decode before decode] batch={batch}\n")
             with self.draft_tp_context(self.draft_model_runner.tp_group):
                 spec_info = self.draft(batch)
+
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(f"[Decode after draft decode] spec_info={spec_info}\n")
+
             logits_output, verify_output, model_worker_batch, can_run_cuda_graph = (
                 self.verify(batch, spec_info)
             )
+
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(f"[Decode after verify] logits_output={logits_output}\nverify_output={verify_output}\nmodel_worker_batch={model_worker_batch}\n")
 
             # If it is None, it means all requests are finished
             if batch.spec_info.verified_id is not None:
                 with self.draft_tp_context(self.draft_model_runner.tp_group):
                     self.forward_draft_extend_after_decode(batch)
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(f"[Decode after draft extend] batch={batch}\n")
             return (
                 logits_output,
                 verify_output.verified_id,
@@ -275,10 +286,14 @@ class EAGLEWorker(TpModelWorker):
             return logits_output, next_token_ids, model_worker_batch.bid, 0, False
         else:
             logits_output, next_token_ids, bid = self.forward_target_extend(batch)
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(f"[Prefill after target prefill] logits_output={logits_output}\nnext_token_ids={next_token_ids}\nbid={bid}\n")
             with self.draft_tp_context(self.draft_model_runner.tp_group):
                 self.forward_draft_extend(
                     batch, logits_output.hidden_states, next_token_ids
                 )
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(f"[Prefill after draft prefill] logits_output={logits_output}\nnext_token_ids={next_token_ids}\nbid={bid}\n")
             return logits_output, next_token_ids, bid, 0, False
 
     def forward_target_extend(
@@ -586,6 +601,8 @@ class EAGLEWorker(TpModelWorker):
             hidden_states=hidden_states,
             verified_id=next_token_ids,
         )
+        if get_tensor_model_parallel_rank() == 0:
+            logger.info(f"[Before forward_draft_extend] batch: {batch}\nhidden_states.shape: {hidden_states.shape}\nnext_token_ids: {next_token_ids}\n")
         batch.spec_info.prepare_for_extend(batch)
         batch.spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
         model_worker_batch = batch.get_model_worker_batch()
@@ -594,6 +611,8 @@ class EAGLEWorker(TpModelWorker):
         )
         forward_batch.return_logprob = False
         logits_output, _ = self.draft_model_runner.forward(forward_batch)
+        if get_tensor_model_parallel_rank() == 0:
+            logger.info(f"[forward_draft_extend model forward] logits_output: {logits_output}\n")
         self._detect_nan_if_needed(logits_output)
         assert isinstance(forward_batch.spec_info, EagleDraftInput)
         assert forward_batch.spec_info is batch.spec_info
@@ -636,9 +655,11 @@ class EAGLEWorker(TpModelWorker):
     def capture_for_decode(
         self, logits_output: LogitsProcessorOutput, draft_input: EagleDraftInput
     ):
+        logger.info(f"[Before capture_for_decode] logits_output.next_token_logits: {logits_output.next_token_logits}\n")
         probs = torch.softmax(logits_output.next_token_logits, dim=-1)
         draft_input.topk_p, draft_input.topk_index = fast_topk(probs, self.topk, dim=-1)
         draft_input.hidden_states = logits_output.hidden_states
+        logger.info(f"[After capture_for_decode] draft_input.topk_p: {draft_input.topk_p}\ndraft_input.topk_index: {draft_input.topk_index}\n")
 
     def _detect_nan_if_needed(self, logits_output: LogitsProcessorOutput):
         if self.enable_nan_detection:

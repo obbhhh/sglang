@@ -20,6 +20,8 @@ from sglang.srt.mem_cache.memory_pool import TokenToKVPoolAllocator
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.speculative.build_eagle_tree import build_tree_kernel_efficient
 from sglang.srt.utils import fast_topk, is_cuda, is_hip, next_power_of_2
+from sglang.srt.distributed import get_tensor_model_parallel_rank
+
 
 if is_cuda():
     from sgl_kernel import (
@@ -70,12 +72,17 @@ class EagleDraftInput:
         assert len(self.verified_id) == len(batch.seq_lens)
 
         pt = 0
+
         for i, extend_len in enumerate(batch.extend_lens):
+            if get_tensor_model_parallel_rank() == 0 and i == 0:
+                logger.info(f"[Before prepare_for_extend]input_ids: {batch.input_ids[pt : pt + extend_len]}\nextend_len: {extend_len}\nverified_id: {self.verified_id[i]}\n")
             input_ids = batch.input_ids[pt : pt + extend_len]
             batch.input_ids[pt : pt + extend_len] = torch.cat(
                 (input_ids[1:], self.verified_id[i].reshape(1))
             )
             pt += extend_len
+            if get_tensor_model_parallel_rank() == 0 and i == 0:
+                logger.info(f"[After prepare_for_extend]input_ids: {batch.input_ids[pt : pt + extend_len]}")
 
     def prepare_extend_after_decode(
         self,
@@ -93,7 +100,14 @@ class EagleDraftInput:
         self.positions = torch.empty_like(self.verified_id, dtype=torch.long)
         new_verified_id = torch.empty_like(self.accept_length, dtype=torch.int32)
         self.accept_length.add_(1)
-
+        if get_tensor_model_parallel_rank() == 0:
+            logger.info(f"[Before prepare_extend_after_decode kernel]\n\
+                        verified_id: {self.verified_id}\naccept_length: {self.accept_length}\n\
+                            accept_length_cpu: {accept_length_cpu}\n\
+                                seq_lens_cpu: {seq_lens_cpu}\n\
+                                    extend_lens: {batch.extend_lens}\n\
+                                        seq_lens: {batch.seq_lens}\n\
+                                            req_pool_indices: {batch.req_pool_indices}\n")
         create_extend_spec_info[(self.accept_length.numel(),)](
             self.verified_id,
             batch.seq_lens,
@@ -104,6 +118,10 @@ class EagleDraftInput:
             next_power_of_2(speculative_num_steps + 1),
         )
 
+        if get_tensor_model_parallel_rank() == 0:
+            logger.info(f"[After prepare_extend_after_decode kernel]\n\
+                        verified_id: {self.verified_id}\naccept_length: {self.accept_length}\n\
+                            new_verified_id: {new_verified_id}\npositions: {self.positions}\n")
         batch.seq_lens_sum = sum(seq_lens_cpu)
         batch.input_ids = self.verified_id
         self.verified_id = new_verified_id

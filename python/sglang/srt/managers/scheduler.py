@@ -1533,6 +1533,9 @@ class Scheduler(
                     )
                 bid = model_worker_batch.bid
             else:
+                from sglang.srt.distributed import get_tensor_model_parallel_rank
+                if get_tensor_model_parallel_rank() == 0:
+                    logger.info(f"[before excute] batch: {batch}\n")
                 (
                     logits_output,
                     next_token_ids,
@@ -1540,6 +1543,12 @@ class Scheduler(
                     num_accepted_tokens,
                     can_run_cuda_graph,
                 ) = self.draft_worker.forward_batch_speculative_generation(batch)
+                if get_tensor_model_parallel_rank() == 0:
+                    logger.info(f"[after excute] logits_output: {logits_output}\n\
+                                next_token_ids: {next_token_ids}\n\
+                                    bid: {bid}\n\
+                                        num_accepted_tokens: {num_accepted_tokens}\n\
+                                            can_run_cuda_graph: {can_run_cuda_graph}\n")
                 self.spec_num_total_accepted_tokens += (
                     num_accepted_tokens + batch.batch_size()
                 )

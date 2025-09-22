@@ -411,7 +411,7 @@ class ModelRunner:
             distributed=get_world_group().world_size > 1,
             cpu_group=get_world_group().cpu_group,
         )
-        self.tp_group = get_tp_group()
+        self.tp_group = get_tp_gr-oup()
         self.attention_tp_group = get_attention_tp_group()
 
         # Check memory for tensor parallelism
